@@ -109,11 +109,7 @@ public final class BulkDecoder {
               case 2 -> bb.getDouble(); // FLOAT
               case 3, 6 -> readUtf8(buf, bb, bb.getInt()); // TEXT, JSON (as String)
               case 4 -> bb.get() != 0; // BOOLEAN
-              case 5 -> { // TIMESTAMP
-                long nanos = bb.getLong();
-                yield Instant.ofEpochSecond(
-                    Math.floorDiv(nanos, 1_000_000_000L), Math.floorMod(nanos, 1_000_000_000L));
-              }
+              case 5 -> Instant.ofEpochSecond(bb.getLong(), bb.getInt()); // TIMESTAMP
               case 7 -> readVector(bb); // VECTOR
               default -> throw new IllegalArgumentException("Unknown type tag: " + tag);
             };

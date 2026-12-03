@@ -92,19 +92,6 @@ public final class ParamEncoder {
     return b.toArray();
   }
 
-  /** Nanoseconds since the epoch, refusing an instant outside the range a TIMESTAMP holds. */
-  static long epochNanos(Instant t) {
-    try {
-      return Math.addExact(Math.multiplyExact(t.getEpochSecond(), 1_000_000_000L), t.getNano());
-    } catch (ArithmeticException e) {
-      throw new IllegalArgumentException(
-          "TIMESTAMP "
-              + t
-              + " is outside the range 1677-09-21T00:12:43.145224192Z to"
-              + " 2262-04-11T23:47:16.854775807Z");
-    }
-  }
-
   /** Mutable growing byte buffer, little-endian. */
   private static final class Buf {
     byte[] data = new byte[256];
@@ -165,7 +152,8 @@ public final class ParamEncoder {
 
     void writeTimestamp(Instant t) {
       writeByte((byte) 5);
-      writeLong(epochNanos(t));
+      writeLong(t.getEpochSecond());
+      writeInt(t.getNano());
     }
 
     void writePositional(Object[] params) {

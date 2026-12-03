@@ -267,7 +267,13 @@ impl<'b> Reader<'b> {
             2 => Value::Float(f64::from_bits(self.i64()? as u64)),
             3 => Value::text(self.str()?),
             4 => Value::Boolean(self.u8()? != 0),
-            5 => Value::Timestamp(DateTime::<Utc>::from_timestamp_nanos(self.i64()?)),
+            5 => {
+                let (secs, nanos) = (self.i64()?, self.u32()?);
+                Value::Timestamp(
+                    DateTime::<Utc>::from_timestamp(secs, nanos)
+                        .ok_or("TIMESTAMP parameter is out of range")?,
+                )
+            }
             6 => Value::json(self.str()?),
             7 => {
                 let count = self.u32()? as usize;
@@ -538,14 +544,9 @@ fn write_value(val: &Value, buf: &mut Vec<u8>) -> R<()> {
             buf.push(*v as u8);
         }
         Value::Timestamp(ts) => {
-            let nanos = ts.timestamp_nanos_opt().ok_or_else(|| {
-                Fail::from(format!(
-                    "TIMESTAMP {ts} is outside the range 1677-09-21 00:12:43.145224192 to \
-                     2262-04-11 23:47:16.854775807"
-                ))
-            })?;
             buf.push(5);
-            buf.extend_from_slice(&nanos.to_le_bytes());
+            buf.extend_from_slice(&ts.timestamp().to_le_bytes());
+            buf.extend_from_slice(&ts.timestamp_subsec_nanos().to_le_bytes());
         }
         Value::Extension(data) => match data.first() {
             None => buf.push(0),

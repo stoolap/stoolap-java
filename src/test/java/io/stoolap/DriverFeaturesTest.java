@@ -16,6 +16,7 @@
 package io.stoolap;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.stoolap.internal.BulkDecoder;
 import java.sql.BatchUpdateException;
@@ -30,6 +31,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -199,15 +201,87 @@ class DriverFeaturesTest {
     }
   }
 
+  /** Instants at the edges of what an engine with years 0000 to 9999 stores. */
+  static final List<Instant> FAR_TIMESTAMPS =
+      List.of(
+          Instant.parse("1500-06-15T12:00:00.123456Z"),
+          Instant.parse("0001-01-01T00:00:00Z"),
+          Instant.parse("9999-12-31T23:59:59.999999Z"),
+          Instant.parse("1680-01-01T00:00:00.000000001Z"),
+          Instant.parse("2253-12-31T23:59:59.999999999Z"));
+
+  /**
+   * Whether the engine stores years 0000 to 9999 in a table. The 0.5.1 engine keeps 1677-09-21 to
+   * 2262-04-11 and refuses a value outside with a type error, so tests that store such a value are
+   * skipped there.
+   */
+  static boolean storesFarTimestamps() throws StoolapException {
+    try (StoolapDB db = StoolapDB.openInMemory()) {
+      db.execute("CREATE TABLE probe (ts TIMESTAMP)");
+      db.execute("INSERT INTO probe VALUES ('0001-01-01 00:00:00')");
+      return true;
+    } catch (StoolapException e) {
+      if (!"22000".equals(e.getSQLState())) throw e;
+      return false;
+    }
+  }
+
   @Test
-  void timestampOutsideTheStoredRangeIsRefused() throws Exception {
+  void farTimestampsBindAndComeBackAsParameters() throws Exception {
+    try (StoolapDB db = StoolapDB.openInMemory();
+        StoolapStmt echo = db.prepare("SELECT $1 AS ts")) {
+      for (Instant t : FAR_TIMESTAMPS) {
+        assertEquals(t, db.query("SELECT $1 AS ts", t).rows().get(0)[0], t.toString());
+        assertEquals(t, echo.query(t).rows().get(0)[0], t.toString());
+      }
+    }
+  }
+
+  @Test
+  void farTimestampsAreStoredAndReadBack() throws Exception {
+    assumeTrue(storesFarTimestamps(), "this engine stores TIMESTAMP 1677 to 2262 only");
+    try (StoolapDB db = StoolapDB.openInMemory()) {
+      db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
+      for (int i = 0; i < FAR_TIMESTAMPS.size(); i++) {
+        db.execute("INSERT INTO t VALUES ($1, $2)", i, FAR_TIMESTAMPS.get(i));
+        String text = FAR_TIMESTAMPS.get(i).toString().replace('T', ' ').replace("Z", "");
+        db.execute("INSERT INTO t VALUES ($1, '" + text + "')", 100 + i);
+      }
+      List<Object[]> rows = db.query("SELECT id, ts FROM t ORDER BY id").rows();
+      try (StoolapCursor c = db.cursor("SELECT id, ts FROM t ORDER BY id")) {
+        for (Object[] row : rows) assertArrayEquals(row, c.next());
+      }
+      for (Object[] row : rows) {
+        Instant want = FAR_TIMESTAMPS.get((int) ((long) row[0] % 100));
+        assertEquals(want, row[1], "id " + row[0]);
+        assertEquals(
+            row[0],
+            db.query("SELECT id FROM t WHERE ts = $1 AND id = $2", want, row[0]).rows().get(0)[0]);
+      }
+    }
+  }
+
+  @Test
+  void subMicrosecondDigitsOutsideTheirRangeRaiseTheEngineTypeError() throws Exception {
     try (StoolapDB db = StoolapDB.openInMemory()) {
       db.execute("CREATE TABLE t (ts TIMESTAMP)");
       StoolapException e =
           assertThrows(
               StoolapException.class,
-              () -> db.execute("INSERT INTO t VALUES ($1)", Instant.parse("2300-01-01T00:00:00Z")));
-      assertTrue(e.getMessage().contains("outside the range"), e.getMessage());
+              () ->
+                  db.execute(
+                      "INSERT INTO t VALUES ($1)",
+                      Instant.parse("1500-06-15T12:00:00.000000001Z")));
+      assertEquals("22000", e.getSQLState());
+      assertTrue(
+          e.getMessage().startsWith("type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC "),
+          e.getMessage());
+      if (storesFarTimestamps()) {
+        assertEquals(
+            "type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC has digits below a"
+                + " microsecond, which a table stores only from 1680-01-01 to 2254-01-01",
+            e.getMessage());
+      }
     }
   }
 
