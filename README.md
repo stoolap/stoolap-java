@@ -384,7 +384,7 @@ HikariDataSource ds = new HikariDataSource(config);
 | `VECTOR(n)` | `float[]` (JDBC `getString`: `"[0.1, 0.2]"`) | `float[]` |
 | `NULL` | `null` | `null` |
 
-A TIMESTAMP holds 1677-09-21 to 2262-04-11 UTC; a value outside that range is refused. `java.sql.Date` and `LocalDate` bind as `yyyy-MM-dd` text and `java.sql.Time` and `LocalTime` as `HH:mm:ss` text, which a TIMESTAMP column reads as UTC; JDBC `getDate` and `getTime` read a TIMESTAMP's UTC date and time, so they round-trip in any JVM time zone. Stoolap has no BLOB type, so a `byte[]` parameter is refused and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
+A TIMESTAMP is read and bound over the whole range an `Instant` holds; the engine decides what it stores. Engines after 0.5.1 store years 0000 to 9999, with digits below a microsecond only from 1680-01-01 to 2254-01-01 (outside, the engine raises a type error, SQLSTATE 22000); the 0.5.1 engine stores 1677-09-21 to 2262-04-11. A `java.sql.Timestamp` before 1582-10-15 prints in the Julian calendar, as `java.sql` defines it, but holds the same instant; read such a value with `getObject(i, Instant.class)` or `LocalDateTime.class` to see its proleptic Gregorian date. `java.sql.Date` and `LocalDate` bind as `yyyy-MM-dd` text and `java.sql.Time` and `LocalTime` as `HH:mm:ss` text, which a TIMESTAMP column reads as UTC; JDBC `getDate` and `getTime` read a TIMESTAMP's UTC date and time, so they round-trip in any JVM time zone. Stoolap has no BLOB type, so a `byte[]` parameter is refused and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
 
 Numeric aggregate results (`SUM`, `AVG`, `MIN`, `MAX` over integer columns) may be returned as `Double` depending on the engine's promotion rules. Use `((Number) value).longValue()` / `.doubleValue()` when reading aggregate output.
 
@@ -441,7 +441,7 @@ type_tag:
   2 FLOAT     f64 LE (8 bytes)
   3 TEXT      len:u32 LE + UTF-8 bytes
   4 BOOLEAN   u8 (0/1)
-  5 TIMESTAMP i64 LE (nanoseconds since the epoch)
+  5 TIMESTAMP seconds:i64 LE + nanos:u32 LE (since the epoch, UTC)
   6 JSON      len:u32 LE + UTF-8 bytes
   7 VECTOR    count:u32 LE + f32 LE each
 ```
@@ -502,15 +502,15 @@ export STOOLAP_LIB=jni/target/release/libstoolap_jni.dylib
 mvn test
 ```
 
-163 tests total, plus the Rust unit tests (`cd jni && cargo test --release`):
+169 tests total, plus the Rust unit tests (`cd jni && cargo test --release`):
 
 | Test file | Count | Covers |
 |---|---|---|
 | `StoolapDBTest` | 57 | Core API: open, execute, query, prepare, begin, clone, error handling, all SQL features |
 | `JdbcTest` | 47 | JDBC driver: Connection, Statement, PreparedStatement, ResultSet, metadata, batches |
 | `PersistenceTest` | 11 | File DB: write → close → reopen → verify (matches Python test_persistence.py) |
-| `DriverFeaturesTest` | 21 | Named parameters, cursors, TIMESTAMP/VECTOR parameters, mid-result errors, closed handles, JDBC batches and transactions |
-| `JdbcConformanceTest` | 21 | DDL with auto-commit off, `execute()` routing (Turkish locale too), batches, parameter checks, dates in a non-UTC zone, `getObject(Class)`, metadata types, streaming, generated keys, isolation, savepoints, SQLState, `DatabaseMetaData` |
+| `DriverFeaturesTest` | 23 | Named parameters, cursors, TIMESTAMP/VECTOR parameters, TIMESTAMP years 0000 to 9999, mid-result errors, closed handles, JDBC batches and transactions |
+| `JdbcConformanceTest` | 25 | DDL with auto-commit off, TRUNCATE, `execute()` routing (Turkish locale too), batches, parameter checks, dates in a non-UTC zone, TIMESTAMP years 0000 to 9999, `getObject(Class)`, metadata types, streaming, generated keys, isolation, savepoints, SQLState, `DatabaseMetaData` |
 | `ConcurrencyTest` | 6 | Close racing use, shared cursors, transactions and JDBC connections, unclosed handles |
 
 ### Benchmark

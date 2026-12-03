@@ -16,6 +16,7 @@
 package io.stoolap;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -283,6 +284,82 @@ class JdbcConformanceTest {
       }
     } finally {
       TimeZone.setDefault(before);
+    }
+  }
+
+  @Test
+  void farTimestampsBindAndComeBackAsParameters() throws Exception {
+    try (Connection c = open();
+        PreparedStatement ps = c.prepareStatement("SELECT ? AS ts")) {
+      for (Instant t : DriverFeaturesTest.FAR_TIMESTAMPS) {
+        ps.setObject(1, t);
+        try (ResultSet rs = ps.executeQuery()) {
+          assertTrue(rs.next());
+          assertEquals(t, rs.getObject(1, Instant.class), t.toString());
+          assertEquals(t, rs.getTimestamp(1).toInstant(), t.toString());
+        }
+      }
+    }
+  }
+
+  @Test
+  void farTimestampsAreStoredAndReadBackThroughEveryBinding() throws Exception {
+    assumeTrue(
+        DriverFeaturesTest.storesFarTimestamps(), "this engine stores TIMESTAMP 1677 to 2262 only");
+    try (Connection c = open();
+        Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
+      List<Instant> far = DriverFeaturesTest.FAR_TIMESTAMPS;
+      try (PreparedStatement ps = c.prepareStatement("INSERT INTO t VALUES (?, ?)")) {
+        for (int i = 0; i < far.size(); i++) {
+          Instant t = far.get(i);
+          Object[] bindings = {
+            t,
+            LocalDateTime.ofInstant(t, ZoneOffset.UTC),
+            OffsetDateTime.ofInstant(t, ZoneOffset.ofHours(3)),
+            Timestamp.from(t)
+          };
+          for (int b = 0; b < bindings.length; b++) {
+            ps.setInt(1, i * 10 + b);
+            if (bindings[b] instanceof Timestamp ts) ps.setTimestamp(2, ts);
+            else ps.setObject(2, bindings[b]);
+            ps.executeUpdate();
+          }
+        }
+      }
+      int rows = 0;
+      try (ResultSet rs = s.executeQuery("SELECT id, ts FROM t ORDER BY id")) {
+        while (rs.next()) {
+          rows++;
+          Instant want = far.get(rs.getInt(1) / 10);
+          String at = "id " + rs.getInt(1);
+          assertEquals(want, rs.getObject(2, Instant.class), at);
+          assertEquals(
+              LocalDateTime.ofInstant(want, ZoneOffset.UTC),
+              rs.getObject(2, LocalDateTime.class),
+              at);
+          assertEquals(want, rs.getObject(2, OffsetDateTime.class).toInstant(), at);
+          assertEquals(want, rs.getTimestamp(2).toInstant(), at);
+          assertEquals(Timestamp.from(want), rs.getObject(2), at);
+        }
+      }
+      assertEquals(far.size() * 4, rows);
+    }
+  }
+
+  @Test
+  void subMicrosecondDigitsOutsideTheirRangeRaiseTheEngineTypeError() throws Exception {
+    try (Connection c = open();
+        Statement s = c.createStatement()) {
+      s.execute("CREATE TABLE t (ts TIMESTAMP)");
+      try (PreparedStatement ps = c.prepareStatement("INSERT INTO t VALUES (?)")) {
+        ps.setObject(1, Instant.parse("1500-06-15T12:00:00.000000001Z"));
+        SQLException e = assertThrows(SQLException.class, ps::executeUpdate);
+        assertEquals("22000", e.getSQLState());
+        assertTrue(
+            e.getMessage().startsWith("type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC "),
+            e.getMessage());
+      }
     }
   }
 
