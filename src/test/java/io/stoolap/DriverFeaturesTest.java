@@ -16,7 +16,6 @@
 package io.stoolap;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.stoolap.internal.BulkDecoder;
 import java.sql.BatchUpdateException;
@@ -25,6 +24,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.SQLTransactionRollbackException;
 import java.sql.Statement;
 import java.sql.Timestamp;
 import java.time.Instant;
@@ -201,7 +201,7 @@ class DriverFeaturesTest {
     }
   }
 
-  /** Instants at the edges of what an engine with years 0000 to 9999 stores. */
+  /** Instants at the edges of what the engine stores, years 0000 to 9999. */
   static final List<Instant> FAR_TIMESTAMPS =
       List.of(
           Instant.parse("1500-06-15T12:00:00.123456Z"),
@@ -209,22 +209,6 @@ class DriverFeaturesTest {
           Instant.parse("9999-12-31T23:59:59.999999Z"),
           Instant.parse("1680-01-01T00:00:00.000000001Z"),
           Instant.parse("2253-12-31T23:59:59.999999999Z"));
-
-  /**
-   * Whether the engine stores years 0000 to 9999 in a table. The 0.5.1 engine keeps 1677-09-21 to
-   * 2262-04-11 and refuses a value outside with a type error, so tests that store such a value are
-   * skipped there.
-   */
-  static boolean storesFarTimestamps() throws StoolapException {
-    try (StoolapDB db = StoolapDB.openInMemory()) {
-      db.execute("CREATE TABLE probe (ts TIMESTAMP)");
-      db.execute("INSERT INTO probe VALUES ('0001-01-01 00:00:00')");
-      return true;
-    } catch (StoolapException e) {
-      if (!"22000".equals(e.getSQLState())) throw e;
-      return false;
-    }
-  }
 
   @Test
   void farTimestampsBindAndComeBackAsParameters() throws Exception {
@@ -239,7 +223,6 @@ class DriverFeaturesTest {
 
   @Test
   void farTimestampsAreStoredAndReadBack() throws Exception {
-    assumeTrue(storesFarTimestamps(), "this engine stores TIMESTAMP 1677 to 2262 only");
     try (StoolapDB db = StoolapDB.openInMemory()) {
       db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
       for (int i = 0; i < FAR_TIMESTAMPS.size(); i++) {
@@ -273,15 +256,10 @@ class DriverFeaturesTest {
                       "INSERT INTO t VALUES ($1)",
                       Instant.parse("1500-06-15T12:00:00.000000001Z")));
       assertEquals("22000", e.getSQLState());
-      assertTrue(
-          e.getMessage().startsWith("type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC "),
+      assertEquals(
+          "type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC has digits below a"
+              + " microsecond, which a table stores only from 1680-01-01 to 2254-01-01",
           e.getMessage());
-      if (storesFarTimestamps()) {
-        assertEquals(
-            "type error: TIMESTAMP 1500-06-15 12:00:00.000000001 UTC has digits below a"
-                + " microsecond, which a table stores only from 1680-01-01 to 2254-01-01",
-            e.getMessage());
-      }
     }
   }
 
@@ -336,6 +314,34 @@ class DriverFeaturesTest {
   }
 
   // ---- Error paths ----
+
+  @Test
+  void aWriteConflictHasSqlState40001AndARefusedCommitEndsTheTransaction() throws Exception {
+    try (StoolapDB db = StoolapDB.open("memory://native-write-conflict");
+        StoolapDB other = db.cloneHandle()) {
+      db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      db.execute("INSERT INTO t VALUES (1, 0)");
+      StoolapTx first = db.begin(true);
+      StoolapTx second = other.begin(true);
+      first.query("SELECT v FROM t");
+      second.query("SELECT v FROM t");
+      first.execute("UPDATE t SET v = 1 WHERE id = 1");
+
+      StoolapException e =
+          assertThrows(
+              StoolapException.class, () -> other.execute("UPDATE t SET v = 3 WHERE id = 1"));
+      assertEquals("40001", e.getSQLState());
+      assertInstanceOf(SQLTransactionRollbackException.class, e.getCause());
+
+      first.commit();
+      second.execute("UPDATE t SET v = 2 WHERE id = 1");
+      StoolapException refused = assertThrows(StoolapException.class, second::commit);
+      assertEquals("40001", refused.getSQLState());
+      assertFalse(second.isActive());
+      second.rollback(); // the engine has rolled back: nothing is left, and no error
+      assertEquals(1L, db.query("SELECT v FROM t").rows().get(0)[0]);
+    }
+  }
 
   @Test
   void runtimeErrorPartWayThroughAResultIsRaised() throws Exception {

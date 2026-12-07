@@ -42,17 +42,19 @@ Maven:
 <dependency>
     <groupId>io.stoolap</groupId>
     <artifactId>stoolap-java</artifactId>
-    <version>0.5.1</version>
+    <version>0.5.2</version>
 </dependency>
 ```
 
 Gradle:
 
 ```groovy
-implementation 'io.stoolap:stoolap-java:0.5.1'
+implementation 'io.stoolap:stoolap-java:0.5.2'
 ```
 
 Driver 0.5.x runs the Stoolap 0.5 engine. It opens a database written by 0.4.x and moves its files forward on its own, with no way back; read the engine's [v0.4.2 to v0.5.0 migration guide](https://stoolap.io/docs/development/migration-v042-to-v050/) before upgrading.
+
+Driver 0.5.2 runs engine 0.5.2. A database it has opened does not open in driver 0.5.1 or earlier, so copy the database directory before the upgrade if you may need to go back. A stored TIMESTAMP with digits below a microsecond outside 1680-01-01 to 2254-01-01, which 0.5.1 could store, stops the open; the error names the table, the column and a row to fix with 0.5.1. Read the engine's [0.5.2 release notes](https://github.com/stoolap/stoolap/releases/tag/v0.5.2) before upgrading.
 
 ---
 
@@ -86,7 +88,7 @@ Or pass it on the command line:
 
 ```bash
 java -Djava.library.path=/path/to/stoolap-java/jni/target/release \
-     -cp stoolap-java-0.5.1.jar:your-app.jar \
+     -cp stoolap-java-0.5.2.jar:your-app.jar \
      your.Main
 ```
 
@@ -184,7 +186,7 @@ try (StoolapDB db = StoolapDB.openInMemory()) {
 }
 ```
 
-Closing a transaction that was not committed rolls it back. A failed `commit()` leaves the transaction active, so it can still be rolled back.
+Closing a transaction that was not committed rolls it back. A `commit()` the engine refuses has rolled the transaction back, so the transaction has ended either way and a later `rollback()` does nothing.
 
 Prepared statements run inside a transaction on their compiled plan:
 
@@ -250,7 +252,7 @@ Runnable worker = () -> {
 };
 ```
 
-Errors carry the SQLState of the engine error: `23505` for a unique or primary key violation, `23502` NOT NULL, `23503` foreign key, `40001` a write conflict worth retrying, `42P01` an unknown table, `42601` a syntax error, and so on.
+Errors carry the SQLState of the engine error: `23505` for a unique or primary key violation, `23502` NOT NULL, `23503` foreign key, `40001` a write conflict worth retrying, `40000` an aborted transaction, `25006` a write to a read-only table, `42P01` an unknown table, `42601` a syntax error, and so on. In JDBC an error of class `40` is a `SQLTransactionRollbackException`; after a write conflict, run the whole transaction again. A refused statement leaves its transaction open, and a refused `commit()` ends it with the connection still in the same auto-commit mode.
 
 ---
 
@@ -384,7 +386,7 @@ HikariDataSource ds = new HikariDataSource(config);
 | `VECTOR(n)` | `float[]` (JDBC `getString`: `"[0.1, 0.2]"`) | `float[]` |
 | `NULL` | `null` | `null` |
 
-A TIMESTAMP is read and bound over the whole range an `Instant` holds; the engine decides what it stores. Engines after 0.5.1 store years 0000 to 9999, with digits below a microsecond only from 1680-01-01 to 2254-01-01 (outside, the engine raises a type error, SQLSTATE 22000); the 0.5.1 engine stores 1677-09-21 to 2262-04-11. A `java.sql.Timestamp` before 1582-10-15 prints in the Julian calendar, as `java.sql` defines it, but holds the same instant; read such a value with `getObject(i, Instant.class)` or `LocalDateTime.class` to see its proleptic Gregorian date. `java.sql.Date` and `LocalDate` bind as `yyyy-MM-dd` text and `java.sql.Time` and `LocalTime` as `HH:mm:ss` text, which a TIMESTAMP column reads as UTC; JDBC `getDate` and `getTime` read a TIMESTAMP's UTC date and time, so they round-trip in any JVM time zone. Stoolap has no BLOB type, so a `byte[]` parameter is refused and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
+A TIMESTAMP is read and bound over the whole range an `Instant` holds; the engine decides what it stores. The engine stores years 0000 to 9999, with digits below a microsecond only from 1680-01-01 to 2254-01-01 (outside, the engine raises a type error, SQLSTATE 22000). A `java.sql.Timestamp` before 1582-10-15 prints in the Julian calendar, as `java.sql` defines it, but holds the same instant; read such a value with `getObject(i, Instant.class)` or `LocalDateTime.class` to see its proleptic Gregorian date. `java.sql.Date` and `LocalDate` bind as `yyyy-MM-dd` text and `java.sql.Time` and `LocalTime` as `HH:mm:ss` text, which a TIMESTAMP column reads as UTC; JDBC `getDate` and `getTime` read a TIMESTAMP's UTC date and time, so they round-trip in any JVM time zone. Stoolap has no BLOB type, so a `byte[]` parameter is refused and JDBC `setBytes` throws `SQLFeatureNotSupportedException`. Any other object binds as its `toString()` text.
 
 Numeric aggregate results (`SUM`, `AVG`, `MIN`, `MAX` over integer columns) may be returned as `Double` depending on the engine's promotion rules. Use `((Number) value).longValue()` / `.doubleValue()` when reading aggregate output.
 
@@ -502,15 +504,15 @@ export STOOLAP_LIB=jni/target/release/libstoolap_jni.dylib
 mvn test
 ```
 
-169 tests total, plus the Rust unit tests (`cd jni && cargo test --release`):
+173 tests total, plus the Rust unit tests (`cd jni && cargo test --release`):
 
 | Test file | Count | Covers |
 |---|---|---|
 | `StoolapDBTest` | 57 | Core API: open, execute, query, prepare, begin, clone, error handling, all SQL features |
 | `JdbcTest` | 47 | JDBC driver: Connection, Statement, PreparedStatement, ResultSet, metadata, batches |
 | `PersistenceTest` | 11 | File DB: write → close → reopen → verify (matches Python test_persistence.py) |
-| `DriverFeaturesTest` | 23 | Named parameters, cursors, TIMESTAMP/VECTOR parameters, TIMESTAMP years 0000 to 9999, mid-result errors, closed handles, JDBC batches and transactions |
-| `JdbcConformanceTest` | 25 | DDL with auto-commit off, TRUNCATE, `execute()` routing (Turkish locale too), batches, parameter checks, dates in a non-UTC zone, TIMESTAMP years 0000 to 9999, `getObject(Class)`, metadata types, streaming, generated keys, isolation, savepoints, SQLState, `DatabaseMetaData` |
+| `DriverFeaturesTest` | 24 | Named parameters, cursors, TIMESTAMP/VECTOR parameters, TIMESTAMP years 0000 to 9999, write conflicts, mid-result errors, closed handles, JDBC batches and transactions |
+| `JdbcConformanceTest` | 28 | DDL with auto-commit off, TRUNCATE, `execute()` routing (Turkish locale too), batches, parameter checks, dates in a non-UTC zone, TIMESTAMP years 0000 to 9999, `getObject(Class)`, metadata types, streaming, generated keys, isolation, savepoints, write conflicts and refused commits, SQLState, `DatabaseMetaData` |
 | `ConcurrencyTest` | 6 | Close racing use, shared cursors, transactions and JDBC connections, unclosed handles |
 
 ### Benchmark
@@ -537,7 +539,7 @@ cargo build --release
 
 ```bash
 mvn clean package
-# Output: target/stoolap-java-0.5.1.jar
+# Output: target/stoolap-java-0.5.2.jar
 ```
 
 ### Shipping prebuilt libraries in the JAR
@@ -589,7 +591,7 @@ Enable-Native-Access: ALL-UNNAMED
 
 ### Version skew between Java driver and Rust engine
 
-`jni/Cargo.toml` pins the `stoolap` crate version the driver is built against (0.5.1, without its CLI features). Driver 0.5.x is built for the Stoolap 0.5 engine; rebuild the native library after changing it.
+`jni/Cargo.toml` pins the `stoolap` crate version the driver is built against (0.5.2, without its CLI features). Driver 0.5.x is built for the Stoolap 0.5 engine; rebuild the native library after changing it.
 
 ---
 

@@ -84,7 +84,9 @@ impl From<jni::errors::Error> for Fail {
 }
 
 /// The SQLState of an engine error, so callers can tell a constraint
-/// violation from a conflict worth retrying.
+/// violation from a conflict worth retrying. The match names every variant,
+/// so a variant a new engine adds fails the build instead of losing its
+/// SQLState.
 fn sqlstate(e: &Error) -> Option<&'static str> {
     Some(match e {
         Error::Parse(_) => "42601",
@@ -109,17 +111,50 @@ fn sqlstate(e: &Error) -> Option<&'static str> {
         | Error::TransactionEnded
         | Error::TransactionCommitted
         | Error::TransactionClosed => "25000",
+        Error::TableReadOnly { .. } => "25006",
+        // The errors `is_retryable()` names: another transaction was in the
+        // way, so running the statement, or after a refused COMMIT the whole
+        // transaction, again may succeed
+        Error::WriteConflict { .. } | Error::SchemaChanged { .. } | Error::ViewOvertaken => "40001",
         Error::TransactionAborted => "40000",
         Error::QueryCancelled => "57014",
         Error::DatabaseLocked => "55P03",
         Error::NotSupported(_) => "0A000",
-        Error::Internal { message } if message.starts_with("write conflict") => "40001",
-        // The insert path reports a NOT NULL violation as an internal error
-        Error::Internal { message } if message.starts_with("NULL value in non-nullable column") => {
-            "23502"
-        }
-        _ => return None,
+        Error::CannotDropPrimaryKey
+        | Error::ColumnIndexOutOfBounds { .. }
+        | Error::EngineAlreadyOpen
+        | Error::EngineNotOpen
+        | Error::ExpressionEvaluation
+        | Error::ExpressionEvaluationWithMessage { .. }
+        | Error::IncomparableTypes
+        | Error::IndexClosed
+        | Error::IndexColumnNotFound
+        | Error::Internal { .. }
+        | Error::InvalidColumnType
+        | Error::Io { .. }
+        | Error::NoRowsReturned
+        | Error::NoStatementsToExecute
+        | Error::NullComparison
+        | Error::SegmentNotFound
+        | Error::TableClosed
+        | Error::TableColumnsNotMatch { .. }
+        | Error::TableHasActiveTransactions
+        | Error::TableHasOpenTransactionRows { .. }
+        | Error::WalFileClosed
+        | Error::WalNotInitialized
+        | Error::WalNotRunning
+        | Error::WalOutcomeUnknown { .. } => return None,
     })
+}
+
+/// The SQLException class for `state`: class 40 is
+/// `SQLTransactionRollbackException`, a `SQLTransientException`, so pools
+/// and retry frameworks retry it.
+fn exception_class(state: Option<&str>) -> &'static str {
+    match state {
+        Some(s) if s.starts_with("40") => "java/sql/SQLTransactionRollbackException",
+        _ => "java/sql/SQLException",
+    }
 }
 
 /// Throws `fail` as a `java.sql.SQLException` carrying its SQLState.
@@ -131,7 +166,7 @@ fn throw(env: &mut JNIEnv, fail: &Fail) {
             None => JObject::null(),
         };
         let ex = env.new_object(
-            "java/sql/SQLException",
+            exception_class(fail.state),
             "(Ljava/lang/String;Ljava/lang/String;)V",
             &[JValue::Object(&msg), JValue::Object(&state)],
         )?;
@@ -1095,6 +1130,35 @@ mod tests {
         let p = r.params()?;
         r.finish()?;
         Ok(p)
+    }
+
+    #[test]
+    fn retryable_errors_are_transaction_rollback_exceptions() {
+        let retryable = [
+            Error::write_conflict("t", Some(1), Some(2), "d"),
+            Error::SchemaChanged { table: "t".into() },
+            Error::ViewOvertaken,
+            Error::TransactionAborted,
+        ];
+        for e in retryable {
+            assert!(e.is_retryable(), "{e}");
+            let state = sqlstate(&e);
+            assert!(state.is_some_and(|s| s.starts_with("40")), "{e}: {state:?}");
+            assert_eq!(
+                exception_class(state),
+                "java/sql/SQLTransactionRollbackException",
+                "{e}"
+            );
+        }
+        let read_only = Error::TableReadOnly {
+            table: "t".into(),
+            reason: "r".into(),
+        };
+        assert_eq!(sqlstate(&read_only), Some("25006"));
+        assert_eq!(
+            exception_class(sqlstate(&read_only)),
+            "java/sql/SQLException"
+        );
     }
 
     #[test]
