@@ -314,6 +314,7 @@ In auto-commit mode a batch runs in a transaction of its own: every row commits,
 
 ```java
 try (Connection conn = DriverManager.getConnection("jdbc:stoolap:memory://")) {
+    conn.createStatement().execute("CREATE TABLE t (id INTEGER, name TEXT)");
     conn.setAutoCommit(false);
     try (Statement stmt = conn.createStatement()) {
         stmt.executeUpdate("INSERT INTO t VALUES (1, 'a')");
@@ -330,7 +331,7 @@ try (Connection conn = DriverManager.getConnection("jdbc:stoolap:memory://")) {
 }
 ```
 
-With auto-commit off, DML runs in a transaction that begins with the first statement. A Stoolap transaction accepts only DML and savepoints, so **DDL commits the open transaction and runs on its own**, as in MySQL and Oracle (`DatabaseMetaData.dataDefinitionCausesTransactionCommit()` is true). `SHOW`, `DESCRIBE` and `EXPLAIN` run outside the transaction and leave it open, and so does every `DatabaseMetaData` lookup. The SQL statements `BEGIN` and `COMMIT` commit the open transaction and `ROLLBACK` rolls it back. A failed `commit()` leaves the transaction open for `rollback()`.
+With auto-commit off, DML runs in a transaction that begins with the first statement. A Stoolap transaction accepts only DML and savepoints, so **DDL commits the open transaction and runs on its own**, as in MySQL and Oracle (`DatabaseMetaData.dataDefinitionCausesTransactionCommit()` is true). `SHOW`, `DESCRIBE` and `EXPLAIN` run outside the transaction and leave it open, and so does every `DatabaseMetaData` lookup. The SQL statements `BEGIN` and `COMMIT` commit the open transaction and `ROLLBACK` rolls it back. A `commit()` the engine refuses ends the transaction, and a later `rollback()` does nothing.
 
 `setTransactionIsolation` takes `TRANSACTION_READ_COMMITTED` (the default) or `TRANSACTION_REPEATABLE_READ`, which runs each transaction on a snapshot; `READ_UNCOMMITTED` is raised to `READ_COMMITTED` and `SERIALIZABLE` is refused. The level applies from the next transaction.
 
@@ -339,6 +340,8 @@ With auto-commit off, DML runs in a transaction that begins with the first state
 `RETURN_GENERATED_KEYS` adds a `RETURNING` clause for the target table's primary key, and the column-name and column-index forms return those columns:
 
 ```java
+conn.createStatement().execute(
+        "CREATE TABLE users (id INTEGER PRIMARY KEY AUTO_INCREMENT, name TEXT)");
 try (PreparedStatement ps = conn.prepareStatement(
         "INSERT INTO users (name) VALUES (?)", Statement.RETURN_GENERATED_KEYS)) {
     ps.setString(1, "Alice");
