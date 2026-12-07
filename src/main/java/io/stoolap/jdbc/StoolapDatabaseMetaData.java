@@ -54,7 +54,7 @@ public class StoolapDatabaseMetaData implements DatabaseMetaData {
 
   @Override
   public String getDriverVersion() throws SQLException {
-    return "0.5.1";
+    return "0.5.2";
   }
 
   @Override
@@ -130,7 +130,9 @@ public class StoolapDatabaseMetaData implements DatabaseMetaData {
 
   @Override
   public String getSQLKeywords() throws SQLException {
-    return "";
+    // The words the engine reserves that SQL:2003 does not name; its other reserved words, KEY
+    // among them, are SQL:2003 keywords
+    return "GLOB,LIMIT,OFFSET,REGEXP,RLIKE";
   }
 
   @Override

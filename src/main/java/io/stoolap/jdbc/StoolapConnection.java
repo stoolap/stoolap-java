@@ -95,9 +95,22 @@ public class StoolapConnection implements Connection {
 
   private void commitActive() throws SQLException {
     if (activeTx != null) {
-      activeTx.commit(); // a failed commit leaves the transaction for rollback()
-      activeTx = null;
+      StoolapTx tx = activeTx;
+      activeTx = null; // a commit the engine refuses has rolled the transaction back
+      try {
+        tx.commit();
+      } catch (StoolapException e) {
+        throw jdbc(e);
+      }
     }
+  }
+
+  /**
+   * The exception a JDBC caller expects: the native API wraps every engine error in a
+   * StoolapException, which hides a retryable one's {@code SQLTransactionRollbackException}.
+   */
+  static SQLException jdbc(SQLException e) {
+    return e instanceof StoolapException && e.getCause() instanceof SQLTransientException t ? t : e;
   }
 
   private void rollbackActive() throws SQLException {

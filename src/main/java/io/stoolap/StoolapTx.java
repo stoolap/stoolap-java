@@ -143,13 +143,17 @@ public class StoolapTx implements AutoCloseable {
   }
 
   /**
-   * Commits and releases the transaction. A failed commit leaves the transaction active, so it can
-   * still be rolled back.
+   * Commits and releases the transaction. A commit the engine refuses has rolled the transaction
+   * back, so the transaction has ended either way; a refused commit raised by a write conflict has
+   * SQLState 40001 and may succeed when the whole transaction runs again.
    */
   public synchronized void commit() throws StoolapException {
-    run(NativeBridge::txCommit);
-    ended = true;
-    handle.close();
+    try {
+      run(NativeBridge::txCommit);
+    } finally {
+      ended = true;
+      handle.close();
+    }
   }
 
   /** Rolls back and releases the transaction. Does nothing once the transaction has ended. */

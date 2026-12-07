@@ -16,7 +16,6 @@
 package io.stoolap;
 
 import static org.junit.jupiter.api.Assertions.*;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
@@ -304,8 +303,6 @@ class JdbcConformanceTest {
 
   @Test
   void farTimestampsAreStoredAndReadBackThroughEveryBinding() throws Exception {
-    assumeTrue(
-        DriverFeaturesTest.storesFarTimestamps(), "this engine stores TIMESTAMP 1677 to 2262 only");
     try (Connection c = open();
         Statement s = c.createStatement()) {
       s.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, ts TIMESTAMP)");
@@ -485,6 +482,88 @@ class JdbcConformanceTest {
     }
   }
 
+  // ---- Write conflicts ----
+
+  @Test
+  void aWriteConflictIsARetryableTransactionRollbackException() throws Exception {
+    String url = "jdbc:stoolap:memory://jdbc-write-conflict-statement";
+    try (Connection holder = DriverManager.getConnection(url);
+        Connection other = DriverManager.getConnection(url);
+        Statement h = holder.createStatement();
+        PreparedStatement update = other.prepareStatement("UPDATE t SET v = ? WHERE id = ?")) {
+      h.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      h.execute("INSERT INTO t VALUES (1, 0), (2, 0)");
+      holder.setAutoCommit(false);
+      h.executeUpdate("UPDATE t SET v = 1 WHERE id = 1");
+
+      update.setInt(1, 2);
+      update.setInt(2, 1);
+      SQLTransactionRollbackException e =
+          assertThrows(SQLTransactionRollbackException.class, update::executeUpdate);
+      assertEquals("40001", e.getSQLState());
+      assertTrue(e.getMessage().startsWith("write conflict: "), e.getMessage());
+
+      // In a transaction the refused statement leaves it open, and runs again once the holder ends
+      other.setAutoCommit(false);
+      update.setInt(2, 2);
+      update.executeUpdate();
+      update.setInt(2, 1);
+      assertThrows(SQLTransactionRollbackException.class, update::executeUpdate);
+      holder.commit();
+      update.executeUpdate();
+      other.commit();
+      try (ResultSet rs = h.executeQuery("SELECT v FROM t ORDER BY id")) {
+        assertTrue(rs.next());
+        assertEquals(2, rs.getInt(1));
+        assertTrue(rs.next());
+        assertEquals(2, rs.getInt(1));
+      }
+    }
+  }
+
+  @Test
+  void aRefusedCommitEndsTheTransactionAndTheConnectionGoesOn() throws Exception {
+    String url = "jdbc:stoolap:memory://jdbc-write-conflict-commit";
+    try (Connection first = DriverManager.getConnection(url);
+        Connection second = DriverManager.getConnection(url);
+        Statement f = first.createStatement();
+        Statement s = second.createStatement()) {
+      f.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)");
+      f.execute("INSERT INTO t VALUES (1, 0), (2, 0)");
+      for (Connection c : List.of(first, second)) {
+        c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+        c.setAutoCommit(false);
+        assertEquals(2, count(c, "t")); // begins the snapshot
+      }
+      f.executeUpdate("UPDATE t SET v = 1 WHERE id = 1");
+      first.commit();
+      s.executeUpdate("UPDATE t SET v = 2 WHERE id = 1");
+      s.executeUpdate("UPDATE t SET v = 2 WHERE id = 2");
+
+      SQLTransactionRollbackException e =
+          assertThrows(SQLTransactionRollbackException.class, second::commit);
+      assertEquals("40001", e.getSQLState());
+      assertFalse(second.getAutoCommit());
+      second.rollback(); // the engine has rolled back: nothing is left, and no error
+      try (ResultSet rs = f.executeQuery("SELECT v FROM t ORDER BY id")) {
+        assertTrue(rs.next());
+        assertEquals(1, rs.getInt(1));
+        assertTrue(rs.next());
+        assertEquals(0, rs.getInt(1));
+      }
+      first.commit();
+
+      // The whole transaction runs again
+      s.executeUpdate("UPDATE t SET v = 2 WHERE id = 1");
+      s.executeUpdate("UPDATE t SET v = 2 WHERE id = 2");
+      second.commit();
+      try (ResultSet rs = f.executeQuery("SELECT SUM(v) FROM t")) {
+        assertTrue(rs.next());
+        assertEquals(4, rs.getInt(1));
+      }
+    }
+  }
+
   // ---- Generated keys, isolation, savepoints, SQLState ----
 
   @Test
@@ -573,10 +652,16 @@ class JdbcConformanceTest {
           "23505",
           assertThrows(SQLException.class, () -> s.execute("INSERT INTO t VALUES (1, 'b')"))
               .getSQLState());
-      assertEquals(
-          "23502",
-          assertThrows(SQLException.class, () -> s.execute("INSERT INTO t VALUES (2, NULL)"))
-              .getSQLState());
+      // A NULL in a NOT NULL column is 23502 on every write path
+      for (String write :
+          List.of(
+              "INSERT INTO t VALUES (2, NULL)",
+              "UPDATE t SET name = NULL WHERE id = 1",
+              "INSERT INTO t SELECT 3, NULL",
+              "INSERT INTO t VALUES (1, 'c') ON CONFLICT (id) DO UPDATE SET name = NULL")) {
+        assertEquals(
+            "23502", assertThrows(SQLException.class, () -> s.execute(write)).getSQLState(), write);
+      }
       assertEquals(
           "42P01",
           assertThrows(SQLException.class, () -> s.executeQuery("SELECT * FROM nope"))
@@ -613,6 +698,22 @@ class JdbcConformanceTest {
   }
 
   // ---- DatabaseMetaData ----
+
+  @Test
+  void metaDataListsTheWordsTheEngineReservesBeyondSql2003() throws Exception {
+    try (Connection c = open();
+        Statement s = c.createStatement()) {
+      List<String> words = List.of(c.getMetaData().getSQLKeywords().split(","));
+      assertEquals(List.of("GLOB", "LIMIT", "OFFSET", "REGEXP", "RLIKE"), words);
+      for (String word : words) {
+        SQLException e =
+            assertThrows(
+                SQLException.class, () -> s.execute("CREATE TABLE t (" + word + " INTEGER)"));
+        assertEquals("42601", e.getSQLState(), word);
+      }
+      s.execute("CREATE TABLE t (\"limit\" INTEGER)"); // a quoted reserved word is a name
+    }
+  }
 
   @Test
   void metaDataDescribesTablesColumnsKeysAndIndexes() throws Exception {

@@ -108,43 +108,47 @@ public class StoolapStatement implements Statement {
     String text = prepared != null ? prepared.getSql() : sql;
     int chunk = chunkSize();
     int timeoutMs = timeoutMs();
-    synchronized (conn) {
-      int p = place(text, placement);
-      if (endedTransaction(p)) return new ChunkReader(NO_COLUMNS, chunk);
-      StoolapTx tx = conn.txFor(p);
-      byte[] buf;
-      if (tx != null) {
-        buf =
-            prepared != null
-                ? tx.handle()
-                    .exclusive(
-                        t ->
-                            prepared
-                                .handle()
-                                .shared(
-                                    s ->
-                                        NativeBridge.txStmtQueryCursor(
-                                            t, s, ParamEncoder.encode(params), chunk)))
-                : tx.handle()
-                    .exclusive(
-                        t ->
-                            NativeBridge.txQueryCursor(
-                                t, text, ParamEncoder.encode(params), chunk));
-      } else if (prepared != null && timeoutMs == 0) {
-        buf =
-            prepared
-                .handle()
-                .shared(s -> NativeBridge.stmtQueryCursor(s, ParamEncoder.encode(params), chunk));
-      } else {
-        buf =
-            conn.getDb()
-                .handle()
-                .shared(
-                    d ->
-                        NativeBridge.queryCursor(
-                            d, text, ParamEncoder.encode(params), chunk, timeoutMs));
+    try {
+      synchronized (conn) {
+        int p = place(text, placement);
+        if (endedTransaction(p)) return new ChunkReader(NO_COLUMNS, chunk);
+        StoolapTx tx = conn.txFor(p);
+        byte[] buf;
+        if (tx != null) {
+          buf =
+              prepared != null
+                  ? tx.handle()
+                      .exclusive(
+                          t ->
+                              prepared
+                                  .handle()
+                                  .shared(
+                                      s ->
+                                          NativeBridge.txStmtQueryCursor(
+                                              t, s, ParamEncoder.encode(params), chunk)))
+                  : tx.handle()
+                      .exclusive(
+                          t ->
+                              NativeBridge.txQueryCursor(
+                                  t, text, ParamEncoder.encode(params), chunk));
+        } else if (prepared != null && timeoutMs == 0) {
+          buf =
+              prepared
+                  .handle()
+                  .shared(s -> NativeBridge.stmtQueryCursor(s, ParamEncoder.encode(params), chunk));
+        } else {
+          buf =
+              conn.getDb()
+                  .handle()
+                  .shared(
+                      d ->
+                          NativeBridge.queryCursor(
+                              d, text, ParamEncoder.encode(params), chunk, timeoutMs));
+        }
+        return new ChunkReader(buf, chunk);
       }
-      return new ChunkReader(buf, chunk);
+    } catch (SQLException e) {
+      throw StoolapConnection.jdbc(e);
     }
   }
 
@@ -153,43 +157,54 @@ public class StoolapStatement implements Statement {
       throws SQLException {
     String text = prepared != null ? prepared.getSql() : sql;
     int timeoutMs = timeoutMs();
-    synchronized (conn) {
-      int p = place(text, placement);
-      if (endedTransaction(p)) return 0;
-      StoolapTx tx = conn.txFor(p);
-      if (tx != null) {
-        return prepared != null
-            ? tx.handle()
-                .exclusive(
-                    t ->
-                        prepared
-                            .handle()
-                            .shared(
-                                s -> NativeBridge.txStmtExec(t, s, ParamEncoder.encode(params))))
-            : tx.handle()
-                .exclusive(t -> NativeBridge.txExecParams(t, text, ParamEncoder.encode(params)));
+    try {
+      synchronized (conn) {
+        int p = place(text, placement);
+        if (endedTransaction(p)) return 0;
+        StoolapTx tx = conn.txFor(p);
+        if (tx != null) {
+          return prepared != null
+              ? tx.handle()
+                  .exclusive(
+                      t ->
+                          prepared
+                              .handle()
+                              .shared(
+                                  s -> NativeBridge.txStmtExec(t, s, ParamEncoder.encode(params))))
+              : tx.handle()
+                  .exclusive(t -> NativeBridge.txExecParams(t, text, ParamEncoder.encode(params)));
+        }
+        if (prepared != null && timeoutMs == 0) {
+          return prepared
+              .handle()
+              .shared(s -> NativeBridge.stmtExec(s, ParamEncoder.encode(params)));
+        }
+        return conn.getDb()
+            .handle()
+            .shared(d -> NativeBridge.execParams(d, text, ParamEncoder.encode(params), timeoutMs));
       }
-      if (prepared != null && timeoutMs == 0) {
-        return prepared.handle().shared(s -> NativeBridge.stmtExec(s, ParamEncoder.encode(params)));
-      }
-      return conn.getDb()
-          .handle()
-          .shared(d -> NativeBridge.execParams(d, text, ParamEncoder.encode(params), timeoutMs));
+    } catch (SQLException e) {
+      throw StoolapConnection.jdbc(e);
     }
   }
 
   /** Runs a prepared statement once per parameter set, atomically outside a transaction. */
   long[] batch(StoolapStmt prepared, Object[][] rows, int placement) throws SQLException {
-    synchronized (conn) {
-      StoolapTx tx = conn.txFor(place(prepared.getSql(), placement));
-      byte[] bin = ParamEncoder.encodeBatch(rows);
-      if (tx != null) {
-        return tx.handle()
-            .exclusive(t -> prepared.handle().shared(s -> NativeBridge.txStmtExecBatch(t, s, bin)));
+    try {
+      synchronized (conn) {
+        StoolapTx tx = conn.txFor(place(prepared.getSql(), placement));
+        byte[] bin = ParamEncoder.encodeBatch(rows);
+        if (tx != null) {
+          return tx.handle()
+              .exclusive(
+                  t -> prepared.handle().shared(s -> NativeBridge.txStmtExecBatch(t, s, bin)));
+        }
+        return conn.getDb()
+            .handle()
+            .shared(d -> prepared.handle().shared(s -> NativeBridge.stmtExecBatch(d, s, bin)));
       }
-      return conn.getDb()
-          .handle()
-          .shared(d -> prepared.handle().shared(s -> NativeBridge.stmtExecBatch(d, s, bin)));
+    } catch (SQLException e) {
+      throw StoolapConnection.jdbc(e);
     }
   }
 
